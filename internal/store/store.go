@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,6 +18,10 @@ import (
 
 type Store struct {
 	pool *pgxpool.Pool
+
+	statsMu     sync.Mutex
+	statsCached Stats
+	statsAt     time.Time
 }
 
 func Connect(ctx context.Context, databaseURL string) (*Store, error) {
@@ -149,6 +154,18 @@ CREATE TABLE IF NOT EXISTS activity (
     seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
+
+-- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
+-- institution and status (singly or combined) and always orders by grant_id
+-- DESC, so each filter column gets an index with grant_id trailing to serve
+-- both the filter and the sort without a separate sort step.
+CREATE INDEX IF NOT EXISTS grants_sponsor_idx ON grants (sponsor, grant_id DESC);
+CREATE INDEX IF NOT EXISTS grants_institution_idx ON grants (institution, grant_id DESC);
+CREATE INDEX IF NOT EXISTS grants_status_idx ON grants (status, grant_id DESC);
+
+-- InstitutionsPage keyset-paginates on (registered_at, address); the primary
+-- key alone (address) cannot serve that order.
+CREATE INDEX IF NOT EXISTS institutions_registered_idx ON institutions (registered_at DESC, address DESC);
 
 INSERT INTO indexer_state (id, cursor_ledger) VALUES (1, 0)
 ON CONFLICT (id) DO NOTHING;
@@ -696,6 +713,34 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	).Scan(&st.InstitutionsTotal, &st.InstitutionsLive, &st.GrantsTotal, &st.GrantsActive,
 		&st.TermsReleased, &st.TermsDisputed, &st.TermsRefunded)
 	return st, err
+}
+
+// CachedStats serves Stats from an in-process cache good for ttl, so a burst
+// of dashboard polls shares one aggregate query instead of each re-scanning
+// institutions, grants and terms. A ttl <= 0 always queries. The cache is a
+// single slot shared by every caller: Stats has no per-request parameters, so
+// there is nothing to key on.
+func (s *Store) CachedStats(ctx context.Context, ttl time.Duration) (Stats, error) {
+	if ttl <= 0 {
+		return s.Stats(ctx)
+	}
+	s.statsMu.Lock()
+	if !s.statsAt.IsZero() && time.Since(s.statsAt) < ttl {
+		st := s.statsCached
+		s.statsMu.Unlock()
+		return st, nil
+	}
+	s.statsMu.Unlock()
+
+	st, err := s.Stats(ctx)
+	if err != nil {
+		return st, err
+	}
+	s.statsMu.Lock()
+	s.statsCached = st
+	s.statsAt = time.Now()
+	s.statsMu.Unlock()
+	return st, nil
 }
 
 // InstitutionStats returns per-institution totals joined from grants and
